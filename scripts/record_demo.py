@@ -329,8 +329,13 @@ def main() -> None:
                       limit_s=args.minutes * 60, mark_key=mark_key)
 
     if args.wait:
+        from zombiesai.demos.capture import not_fullscreen, parse_mode
+
+        mode = parse_mode((game_settings or {}).get("dvars", {}).get("r_mode"))
+        said = None
+
         def capturable() -> bool:
-            nonlocal capture
+            nonlocal capture, said
             if capture is None:
                 try:
                     capture = open_capture()
@@ -338,6 +343,17 @@ def main() -> None:
                     live.send("waiting")
                     return False
             try:
+                problem = not_fullscreen(capture.window_size(), mode)
+                if problem:
+                    if problem != said:
+                        print(f"  {problem}")
+                        said = problem
+                    live.send("waiting", note=problem)
+                    # Let it go: a capture's region is fixed when it opens, so one opened on the small window
+                    # would keep grabbing that corner after the window went fullscreen.
+                    capture.close()
+                    capture = None
+                    return False
                 ok = capture.is_capturable()
                 if not ok:
                     live.send("waiting")

@@ -451,3 +451,22 @@ def test_grab_bgrx_fails_and_recovers_as_grab_does():
     x.exists = False
     with pytest.raises(WindowGone):
         grabber.grab_bgrx()
+
+
+def test_parse_mode_reads_r_mode():
+    from zombiesai.demos.capture import parse_mode
+
+    assert parse_mode("2560x1440") == (2560, 1440)
+    assert parse_mode(None) is None
+    assert parse_mode("auto") is None
+
+
+def test_a_tiled_game_window_is_not_fit_to_record():
+    # demo_0010: the window was tiled to a quarter of the screen while the game rendered 1440p, and most of
+    # the session came out frozen. The recorder must hold the countdown until the window is fullscreen.
+    from zombiesai.demos.capture import not_fullscreen
+
+    problem = not_fullscreen((1261, 686), (2560, 1440))
+    assert problem and "1261x686" in problem and "Super+F" in problem
+    assert not_fullscreen((2560, 1440), (2560, 1440)) is None
+    assert not_fullscreen((1261, 686), None) is None  # no r_mode known: nothing to compare against

@@ -357,6 +357,21 @@ class X11Grabber:
     def size(self) -> tuple[int, int]:
         return self.region[2], self.region[3]
 
+    def window_size(self) -> tuple[int, int]:
+        """The window's size now, asked of X. Not `size`: the region is fixed when the grabber opens, and a
+        window that later grows (tiled, then made fullscreen) still grabs fine at the old, smaller region."""
+        x = self.x
+        clear_errors()
+        attributes = XWindowAttributes()
+        ok = x.get_attributes(self.display, self.window, ctypes.byref(attributes))
+        try:
+            check_errors(x, self.display, f"window 0x{self.window:x}")
+        except X11Error as error:
+            raise WindowGone(f"window 0x{self.window:x} no longer exists ({error})") from error
+        if not ok:
+            raise WindowGone(f"window 0x{self.window:x} no longer exists")
+        return int(attributes.width), int(attributes.height)
+
     def _attach_shm(self) -> None:
         x, (_, _, width, height) = self.x, self.region
         info = XShmSegmentInfo()

@@ -70,7 +70,7 @@ def status_lines(message: dict | None, now: float) -> tuple[str, list[tuple[str,
     key = str(message.get("mark_key") or "F8").upper()
     if state == "waiting":
         return "wait", [("● ", L.AMBER), ("WAITING FOR THE GAME WINDOW", L.CHALK)], \
-            "switch to the game: recording starts after a countdown"
+            message.get("note") or "switch to the game: recording starts after a countdown"
     if state == "countdown":
         left = max(0.0, float(message.get("until", now)) - time.time())
         return "wait", [("RECORDING IN ", L.CHALK), (f"{math.ceil(left)}", L.AMBER)], "hands on the controls"

@@ -39,6 +39,28 @@ class CaptureLost(RuntimeError):
 FROZEN_READS = 3
 
 
+def parse_mode(r_mode: str | None) -> tuple[int, int] | None:
+    """The game's `r_mode` dvar ("2560x1440") as (width, height), or None when it is missing or unreadable."""
+    try:
+        width, height = str(r_mode).lower().split("x")
+        return int(width), int(height)
+    except (AttributeError, ValueError):
+        return None
+
+
+def not_fullscreen(window: tuple[int, int], mode: tuple[int, int] | None) -> str | None:
+    """Why a game window of this size is not fit to record, or None if it is.
+
+    WaW renders at `r_mode` whatever its window's size. Tiled beside other windows, the window shows only the
+    top-left corner of that picture (no HUD, no viewmodel), and XWayland updates it a few times a second at
+    best -- so the recorder sees the same picture over and over and calls most of the session lost (demo_0010:
+    a 1261x686 window, 48% of steps stale, and the overlay flickering CAPTURE LOST all through play)."""
+    if mode is None or tuple(window) == tuple(mode):
+        return None
+    return (f"the game window is {window[0]}x{window[1]}, not the game's {mode[0]}x{mode[1]}: it is not "
+            "fullscreen. Focus it and press Super+F")
+
+
 class ScreenCapture:
     """The game's X11 window -- by title or id, on `display` or $DISPLAY -- as policy frames and HUD crops.
 
@@ -112,6 +134,10 @@ class ScreenCapture:
         live = self._probe is not None and not np.array_equal(sample, self._probe)
         self._probe = sample
         return live
+
+    def window_size(self) -> tuple[int, int]:
+        """The game window's size now (see `X11Grabber.window_size`); raises `WindowGone` once it is destroyed."""
+        return self._grabber.window_size()
 
     def read(self) -> np.ndarray:
         """The next policy frame -- or, while the window cannot be grabbed, the last good one again, with
