@@ -16,6 +16,16 @@ converts to an RGB array of its own, for scripts that keep frames.
 Grabbing the whole root window does not work on a Wayland compositor -- XWayland's root is not the desktop.
 Grab the game's window instead: `X11Grabber(window="World at War")`.
 
+**The grab only sees what X has, and a flipped window has nothing new.** XWayland "flips" a window whose
+client presents a buffer covering it -- DXVK's swapchain on Wine's client window, during play -- handing the
+game's buffer straight to the compositor without copying it into the window's X pixmap. The player sees
+every frame; `XShmGetImage` sees the pixmap, which is only refreshed when a frame is copied rather than
+flipped (7-17% of grabs were new in Nacht on 2026-11-29, against 97% at the main menu; the overlay
+flickered CAPTURE LOST all through play while the screen was smooth). So the grabber maps
+a 1x1 child window of its own in the top-right corner of the game's window (`FlipGuard`): a window that is
+not wholly visible cannot be flipped, so every frame is copied into the pixmap and the grab is live. It
+costs one pixel of the picture (left unpainted, so it keeps whatever was there) and a copy per game frame.
+
 A window can stop being readable without anything being wrong: switch Hyprland workspace, minimise it, or let
 a popup take over, and `XShmGetImage` answers BadMatch until it is back. Those arrive as `WindowUnavailable`,
 which a caller can wait out; a window that no longer exists at all arrives as `WindowGone`, which it cannot.
@@ -180,6 +190,14 @@ class _Xlib:
             [void, ulong, ulong, ctypes.c_long, ctypes.c_long, cint, ulong, ctypes.POINTER(ulong),
              ctypes.POINTER(cint), ctypes.POINTER(ulong), ctypes.POINTER(ulong), ctypes.POINTER(void)],
         )
+        self.create_simple_window = _bind(
+            x11, "XCreateSimpleWindow", ulong, [void, ulong, cint, cint, uint, uint, uint, ulong, ulong]
+        )
+        self.set_background_pixmap = _bind(x11, "XSetWindowBackgroundPixmap", cint, [void, ulong, ulong])
+        self.map_raised = _bind(x11, "XMapRaised", cint, [void, ulong])
+        self.raise_window = _bind(x11, "XRaiseWindow", cint, [void, ulong])
+        self.move_window = _bind(x11, "XMoveWindow", cint, [void, ulong, cint, cint])
+        self.flush = _bind(x11, "XFlush", cint, [void])
         self.shm_query = _bind(xext, "XShmQueryExtension", cint, [void])
         self.shm_create_image = _bind(
             xext, "XShmCreateImage", image_p,
@@ -303,6 +321,53 @@ def region_on_screen(origin: tuple[int, int], region: tuple[int, int, int, int],
     return left >= 0 and top >= 0 and left + region[2] <= root[0] and top + region[3] <= root[1]
 
 
+class FlipGuard:
+    """A 1x1 window of our own, mapped inside the captured window's top-right corner, so XWayland copies the
+    game's frames into the window's pixmap instead of flipping them past it (see the module docstring).
+
+    Present flips a window only while nothing covers any of it; a child window stacked above the client
+    window that presents is enough. It has no background, so X never paints it: the pixel keeps whatever the
+    window last copied there. It belongs to the grabber's connection and dies with it, so a crashed recorder
+    leaves nothing behind in the game's window. The game can stack a window of its own above it (a new
+    client window after a video restart), so the grabber raises it again every `RAISE_EVERY` grabs.
+    """
+
+    RAISE_EVERY = 15  # one second at 15 Hz; a raise is one async request, but each one notifies the game
+
+    def __init__(self, x: "_Xlib", display, parent: int, width: int):
+        self.x, self.display, self.parent = x, display, parent
+        self.window: int | None = None
+        self.error: str | None = None
+        self._grabs = 0
+        clear_errors()
+        window = int(x.create_simple_window(display, parent, max(width - 1, 0), 0, 1, 1, 0, 0, 0))
+        x.set_background_pixmap(display, window, 0)  # None: never painted
+        x.map_raised(display, window)
+        try:
+            check_errors(x, display, f"guarding window 0x{parent:x} against flips")
+        except X11Error as error:
+            self.error = str(error)  # capture still works, only staler: not worth failing over
+            return
+        self.window = window
+
+    def tick(self) -> None:
+        """Called on every grab: raises the guard again once every RAISE_EVERY of them. Not synced -- an
+        error, which only a destroyed game window could cause, surfaces with the grab's own check."""
+        self._grabs += 1
+        if self.window is not None and self._grabs % self.RAISE_EVERY == 0:
+            self.x.raise_window(self.display, self.window)
+
+    def follow(self, width: int) -> None:
+        """Keep it in the corner of a window that was resized."""
+        if self.window is not None:
+            self.x.move_window(self.display, self.window, max(width - 1, 0), 0)
+            self.x.flush(self.display)
+
+    def describe(self) -> dict:
+        return {"window": f"0x{self.window:x}" if self.window is not None else None,
+                **({"error": self.error} if self.error else {})}
+
+
 def _display_name(display: str | None) -> bytes | None:
     name = display or os.environ.get("DISPLAY")
     return name.encode() if name else None
@@ -311,6 +376,8 @@ def _display_name(display: str | None) -> bytes | None:
 class X11Grabber:
     """Reads pixels out of one X11 drawable, as fast as the server will hand them over."""
 
+    guard: "FlipGuard | None" = None  # class-level too, so a grabber built without __init__ (tests) has none
+
     def __init__(
         self,
         window: int | str | None = None,
@@ -318,8 +385,10 @@ class X11Grabber:
         display: str | None = None,
         region: tuple[int, int, int, int] | None = None,
         shm: bool = True,
+        guard_flips: bool = True,
     ):
         x = self.x = xlib()
+        self.guard: FlipGuard | None = None
         self.shm_info = None
         self.image = None
         self._buffer = None
@@ -352,6 +421,8 @@ class X11Grabber:
         if self._shm:
             self._attach_shm()
         self.backend = "xshm" if self.image else "xgetimage"
+        if guard_flips and self.window != self.root:
+            self.guard = FlipGuard(x, self.display, self.window, attributes.width)
 
     @property
     def size(self) -> tuple[int, int]:
@@ -524,6 +595,8 @@ class X11Grabber:
                 f"window 0x{self.window:x} is not viewable (minimised, unmapped, or on another workspace)"
             )
         size = (attributes.width, attributes.height)
+        if self.guard is not None:
+            self.guard.follow(attributes.width)
         if self._follows_window and size != self.size:
             self.region = (0, 0, int(size[0]), int(size[1]))
             if self._shm:
@@ -545,6 +618,8 @@ class X11Grabber:
 
     def _read_bgrx(self) -> np.ndarray:
         x, (left, top, width, height) = self.x, self.region
+        if self.guard is not None:
+            self.guard.tick()
         if self.image is not None:
             raw, stride = self._shm_read()
         else:
@@ -571,6 +646,7 @@ class X11Grabber:
             "window": f"0x{self.window:x}",
             "region": list(self.region),
             "depth": self.depth,
+            **({"flip_guard": self.guard.describe()} if self.guard is not None else {}),
         }
 
     def close(self) -> None:
